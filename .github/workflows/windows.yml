@@ -1,0 +1,76 @@
+name: Freefall zh-CN for Windows
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      SOURCE_SHA: '583c4823a48ec22411567fccdcd30c99d35580bb'
+    steps:
+      - name: Fetch the Chinese UI from Freefall PR 59
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: XR-stb/freefall
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Verify source and prepare toolchain
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA) { throw 'Unexpected source commit' }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE) { throw 'NASM setup failed' }
+            'C:\Program Files\NASM' | Add-Content -Path $env:GITHUB_PATH
+          }
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust setup failed' }
+
+      - name: Prepare patched webrtc-sctp
+        shell: pwsh
+        run: |
+          nasm -v
+          pwsh -NoProfile -File scripts/prepare-deps.ps1
+          if ($LASTEXITCODE) { throw 'Dependency preparation failed' }
+
+      - name: Build the application and RTC worker
+        run: cargo +stable build --release --locked --target x86_64-pc-windows-msvc --bin freefall --bin freefall-rtc
+
+      - name: Check native imports, smoke test and package
+        shell: pwsh
+        run: |
+          $bin = 'target/x86_64-pc-windows-msvc/release'
+          python scripts/check-windows-imports.py "$bin/freefall.exe" "$bin/freefall-rtc.exe"
+          if ($LASTEXITCODE) { throw 'Windows import check failed' }
+          New-Item -ItemType Directory -Path package | Out-Null
+          Copy-Item -Path "$bin/freefall.exe","$bin/freefall-rtc.exe","LICENSE","README.md" -Destination package
+          & ./package/freefall.exe --help | Out-Null
+          if ($LASTEXITCODE) { throw 'Freefall smoke test failed' }
+          # EOF must stop the worker before it opens audio or networking.
+          python -c "import subprocess, sys; p = subprocess.run(['package/freefall-rtc.exe'], input=b'', timeout=15, capture_output=True); sys.exit(0 if p.returncode == 1 and b'missing config' in p.stderr else 1)"
+          if ($LASTEXITCODE) { throw 'RTC worker startup failed' }
+          @("Freefall by Ivan Malison (MIT). Unofficial build with Chinese UI by XR-stb.",
+            "https://github.com/colonelpanic8/freefall/pull/59",
+            "https://github.com/XR-stb/freefall/tree/$env:SOURCE_SHA",
+            "https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID") | Set-Content -Path package/SOURCE.txt
+          Get-FileHash package/*.exe -Algorithm SHA256 | ForEach-Object {
+            '{0}  {1}' -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf)
+          } | Tee-Object -FilePath package/SHA256SUMS
+          Get-Content package/SHA256SUMS | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload portable Windows x64 package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: freefall-zh-windows-x64-583c4823
+          path: package/
+          if-no-files-found: error
+          retention-days: 3
